@@ -1,7 +1,8 @@
 import { addPersonAction, deletePersonAction, newDeviceAction, revokeDeviceAction, saveScheduleAction } from "../actions.ts";
-import { ConfirmSubmit } from "../ui.tsx";
+import { ActionForm, ConfirmSubmit } from "../ui.tsx";
 import { getStore } from "@/lib/store.ts";
-import { STATUSES, STATUS_META } from "@/lib/status.ts";
+import { DEVICE_STALE_MS, STATUSES, STATUS_META } from "@/lib/status.ts";
+import { ago } from "@/lib/time.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -9,35 +10,26 @@ export const dynamic = "force-dynamic";
 const ORDER = [1, 2, 3, 4, 5, 6, 0];
 const DAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-function ago(ms: number | undefined): string {
-  if (!ms) return "never";
-  const m = Math.round((Date.now() - ms) / 60000);
-  if (m < 1) return "just now";
-  if (m < 60) return `${m}m ago`;
-  if (m < 48 * 60) return `${Math.round(m / 60)}h ago`;
-  return `${Math.round(m / 1440)}d ago`;
-}
-
 export default async function People() {
   const store = getStore();
   const [people, devices, seen] = await Promise.all([store.listPeople(), store.listDevices(), store.lastSeen()]);
-  const stale = Date.now() - 30 * 60 * 1000; // missed ~3 polls
+  const stale = Date.now() - DEVICE_STALE_MS;
 
   return (
     <>
       <section>
         <h2>Add person</h2>
-        <form action={addPersonAction} className="range">
+        <ActionForm action={addPersonAction} className="range" resetOnSuccess>
           <input name="name" placeholder="name" required maxLength={60} />
           <button type="submit">Add</button>
-        </form>
+        </ActionForm>
       </section>
 
       {people.map((p) => {
         const tokens = Object.keys(devices).filter((t) => devices[t] === p.id);
         return (
           <section key={p.id} className="person">
-            <form action={saveScheduleAction} className="schedule">
+            <ActionForm action={saveScheduleAction} className="schedule">
               <input type="hidden" name="id" value={p.id} />
               <input name="name" defaultValue={p.name} aria-label="name" className="name" />
               <div className="week">
@@ -55,7 +47,7 @@ export default async function People() {
                 ))}
               </div>
               <button type="submit">Save</button>
-            </form>
+            </ActionForm>
 
             <div className="devices">
               <h3>Lights</h3>
@@ -65,20 +57,20 @@ export default async function People() {
                   <li key={t}>
                     <code>{t}</code>
                     <span className={(seen[t] ?? 0) < stale ? "bad" : "ok"}>{ago(seen[t])}</span>
-                    <form action={revokeDeviceAction.bind(null, t)}>
+                    <ActionForm action={revokeDeviceAction.bind(null, t)}>
                       <ConfirmSubmit message="Revoke this token? That light goes stale on its next poll.">revoke</ConfirmSubmit>
-                    </form>
+                    </ActionForm>
                   </li>
                 ))}
               </ul>
-              <form action={newDeviceAction.bind(null, p.id)}>
+              <ActionForm action={newDeviceAction.bind(null, p.id)}>
                 <button type="submit" className="link">+ new device token</button>
-              </form>
+              </ActionForm>
             </div>
 
-            <form action={deletePersonAction.bind(null, p.id)} className="del">
+            <ActionForm action={deletePersonAction.bind(null, p.id)} className="del">
               <ConfirmSubmit message={`Delete ${p.name} and their lights?`}>delete person</ConfirmSubmit>
-            </form>
+            </ActionForm>
           </section>
         );
       })}

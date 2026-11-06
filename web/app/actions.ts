@@ -10,12 +10,18 @@ import { isISODate, todayISO } from "@/lib/time.ts";
 // no auth beyond the vpn allowlist in proxy.ts: anyone on the vpn can edit anyone
 // fine for a team of 12, swap for entra sso if that ever stops being true
 
+// actions return this instead of throwing, the client turns errors into toasts
+export type ActionResult = { ok: true } | { ok: false; error: string };
+
+// expected failures, message is written for the person clicking
+class UserError extends Error {}
+
 const shortId = () => randomUUID().slice(0, 8);
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
 
 async function mustGet(id: string): Promise<Person> {
   const p = await getStore().getPerson(id);
-  if (!p) throw new Error("person not found");
+  if (!p) throw new UserError("That person no longer exists. The page has been refreshed.");
   return p;
 }
 
@@ -28,68 +34,92 @@ function refresh() {
   revalidatePath("/people");
 }
 
+// refresh either way, so a page that went stale (e.g. dev store wiped) heals itself on the next click
+async function run(fn: () => Promise<void>): Promise<ActionResult> {
+  try {
+    await fn();
+    return { ok: true };
+  } catch (e) {
+    if (e instanceof UserError) return { ok: false, error: e.message };
+    console.error("[action]", e);
+    const detail = process.env.NODE_ENV !== "production" && e instanceof Error ? ` (${e.message})` : "";
+    return { ok: false, error: `Couldn't save that, check the server log.${detail}` };
+  } finally {
+    refresh();
+  }
+}
+
 // ---------- board ----------
 
-export async function setDayAction(personId: string, date: string, status: string) {
-  if (!isISODate(date)) throw new Error("bad date");
-  if (status !== "default" && !isStatus(status)) throw new Error("bad status");
-  const p = await mustGet(personId);
-  await save(setDay(p, date, status as Status | "default", shortId()));
-  refresh();
+export async function setDayAction(personId: string, date: string, status: string): Promise<ActionResult> {
+  return run(async () => {
+    if (!isISODate(date)) throw new UserError("That date isn't valid.");
+    if (status !== "default" && !isStatus(status)) throw new UserError("That status isn't valid.");
+    const p = await mustGet(personId);
+    await save(setDay(p, date, status as Status | "default", shortId()));
+  });
 }
 
-export async function addRangeAction(fd: FormData) {
-  const personId = str(fd, "person");
-  const status = str(fd, "status");
-  const start = str(fd, "start");
-  const end = str(fd, "end") || start;
-  const note = str(fd, "note").slice(0, 80);
-  if (!isStatus(status)) throw new Error("bad status");
-  if (!isISODate(start) || !isISODate(end) || end < start) throw new Error("bad dates");
+export async function addRangeAction(fd: FormData): Promise<ActionResult> {
+  return run(async () => {
+    const personId = str(fd, "person");
+    const status = str(fd, "status");
+    const start = str(fd, "start");
+    const end = str(fd, "end") || start;
+    const note = str(fd, "note").slice(0, 80);
+    if (!isStatus(status)) throw new UserError("That status isn't valid.");
+    if (!isISODate(start) || !isISODate(end)) throw new UserError("Pick a valid start and end date.");
+    if (end < start) throw new UserError("The end date is before the start date.");
 
-  const p = await mustGet(personId);
-  p.overrides.push({ id: shortId(), status, start, end, note: note || undefined, createdAt: Date.now() });
-  await save(p);
-  refresh();
+    const p = await mustGet(personId);
+    p.overrides.push({ id: shortId(), status, start, end, note: note || undefined, createdAt: Date.now() });
+    await save(p);
+  });
 }
 
-export async function deleteOverrideAction(personId: string, overrideId: string) {
-  const p = await mustGet(personId);
-  p.overrides = p.overrides.filter((o) => o.id !== overrideId);
-  await save(p);
-  refresh();
+export async function deleteOverrideAction(personId: string, overrideId: string): Promise<ActionResult> {
+  return run(async () => {
+    const p = await mustGet(personId);
+    p.overrides = p.overrides.filter((o) => o.id !== overrideId);
+    await save(p);
+  });
 }
 
 // ---------- people ----------
 
-export async function addPersonAction(fd: FormData) {
-  const name = str(fd, "name").slice(0, 60);
-  if (!name) return;
-  await getStore().putPerson({ id: shortId(), name, weekly: [...DEFAULT_WEEKLY], overrides: [] });
-  refresh();
+export async function addPersonAction(fd: FormData): Promise<ActionResult> {
+  return run(async () => {
+    const name = str(fd, "name").slice(0, 60);
+    if (!name) throw new UserError("Enter a name.");
+    await getStore().putPerson({ id: shortId(), name, weekly: [...DEFAULT_WEEKLY], overrides: [] });
+  });
 }
 
-export async function saveScheduleAction(fd: FormData) {
-  const p = await mustGet(str(fd, "id"));
-  const name = str(fd, "name").slice(0, 60);
-  const weekly = Array.from({ length: 7 }, (_, i) => str(fd, `d${i}`));
-  if (!weekly.every(isStatus)) throw new Error("bad schedule");
-  await save({ ...p, name: name || p.name, weekly: weekly as Status[] });
-  refresh();
+export async function saveScheduleAction(fd: FormData): Promise<ActionResult> {
+  return run(async () => {
+    const p = await mustGet(str(fd, "id"));
+    const name = str(fd, "name").slice(0, 60);
+    const weekly = Array.from({ length: 7 }, (_, i) => str(fd, `d${i}`));
+    if (!weekly.every(isStatus)) throw new UserError("One of the schedule days has an invalid status.");
+    await save({ ...p, name: name || p.name, weekly: weekly as Status[] });
+  });
 }
 
-export async function deletePersonAction(personId: string) {
-  await getStore().deletePerson(personId);
-  refresh();
+export async function deletePersonAction(personId: string): Promise<ActionResult> {
+  return run(async () => {
+    await getStore().deletePerson(personId);
+  });
 }
 
-export async function newDeviceAction(personId: string) {
-  await mustGet(personId);
-  await getStore().putDevice(randomBytes(18).toString("base64url"), personId);
-  refresh();
+export async function newDeviceAction(personId: string): Promise<ActionResult> {
+  return run(async () => {
+    await mustGet(personId);
+    await getStore().putDevice(randomBytes(18).toString("base64url"), personId);
+  });
 }
 
-export async function revokeDeviceAction(token: string) {
-  await getStore().deleteDevice(token);
-  refresh();
+export async function revokeDeviceAction(token: string): Promise<ActionResult> {
+  return run(async () => {
+    await getStore().deleteDevice(token);
+  });
 }

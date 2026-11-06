@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { addRangeAction, deleteOverrideAction } from "./actions.ts";
-import { CellSelect } from "./ui.tsx";
+import { ActionForm, CellSelect } from "./ui.tsx";
 import { getStore } from "@/lib/store.ts";
 import { resolve } from "@/lib/resolve.ts";
 import { STATUSES, STATUS_META, type Status } from "@/lib/status.ts";
@@ -94,7 +94,7 @@ export default async function Board({ searchParams }: { searchParams: Promise<{ 
 
       <section>
         <h2>Add a stretch</h2>
-        <form action={addRangeAction} className="range">
+        <ActionForm action={addRangeAction} className="range" resetOnSuccess>
           <select name="person" required>
             {people.map((p) => (
               <option key={p.id} value={p.id}>
@@ -113,7 +113,7 @@ export default async function Board({ searchParams }: { searchParams: Promise<{ 
           <input type="date" name="end" defaultValue={today} />
           <input name="note" placeholder="note (optional)" maxLength={80} />
           <button type="submit">Add</button>
-        </form>
+        </ActionForm>
       </section>
 
       {upcoming.length > 0 && (
@@ -127,9 +127,9 @@ export default async function Board({ searchParams }: { searchParams: Promise<{ 
                   <b>{p.name}</b> · {STATUS_META[o.status].label} · {o.start === o.end ? shortLabel(o.start) : `${shortLabel(o.start)} → ${shortLabel(o.end)}`}
                   {o.note && <em> · {o.note}</em>}
                 </span>
-                <form action={deleteOverrideAction.bind(null, p.id, o.id)}>
+                <ActionForm action={deleteOverrideAction.bind(null, p.id, o.id)}>
                   <button type="submit" className="link">remove</button>
-                </form>
+                </ActionForm>
               </li>
             ))}
           </ul>

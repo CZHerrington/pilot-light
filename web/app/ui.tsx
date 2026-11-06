@@ -1,8 +1,49 @@
 "use client";
 
 import { useTransition } from "react";
-import { setDayAction } from "./actions.ts";
+import { setDayAction, type ActionResult } from "./actions.ts";
+import { toast } from "./toast.tsx";
 import { STATUSES, STATUS_META, type Status } from "@/lib/status.ts";
+
+// run an action and toast on failure. a throw here means the request itself died (server down, crashed)
+async function call(fn: () => Promise<ActionResult>): Promise<ActionResult> {
+  let r: ActionResult;
+  try {
+    r = await fn();
+  } catch {
+    r = { ok: false, error: "Couldn't reach the server. Check it's running and try again." };
+  }
+  if (!r.ok) toast(r.error);
+  return r;
+}
+
+// form that submits to a server action and toasts errors instead of crashing the page
+// needs js, unlike a plain <form action>, which is the price of seeing the error
+export function ActionForm(props: {
+  action: (fd: FormData) => Promise<ActionResult>;
+  resetOnSuccess?: boolean;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const [pending, start] = useTransition();
+  return (
+    <form
+      className={props.className}
+      data-pending={pending || undefined}
+      onSubmit={(e) => {
+        e.preventDefault();
+        const form = e.currentTarget;
+        const fd = new FormData(form);
+        start(async () => {
+          const r = await call(() => props.action(fd));
+          if (r.ok && props.resetOnSuccess) form.reset();
+        });
+      }}
+    >
+      {props.children}
+    </form>
+  );
+}
 
 // one board cell: colored select, change = save
 export function CellSelect(props: {
@@ -27,8 +68,13 @@ export function CellSelect(props: {
       defaultValue={value}
       disabled={pending}
       onChange={(e) => {
-        const next = e.currentTarget.value;
-        start(() => setDayAction(props.personId, props.date, next));
+        const el = e.currentTarget;
+        const next = el.value;
+        start(async () => {
+          const r = await call(() => setDayAction(props.personId, props.date, next));
+          // key didn't change, so put the old value back by hand
+          if (!r.ok) el.value = value;
+        });
       }}
     >
       <option value="default">{STATUS_META[props.scheduled].label} (usual)</option>

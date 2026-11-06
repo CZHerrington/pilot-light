@@ -43,3 +43,12 @@ export function mondayOf(iso: string): string {
 export function shortLabel(iso: string): string {
   return at(iso).toLocaleDateString("en-US", { weekday: "short", month: "numeric", day: "numeric", timeZone: "UTC" });
 }
+
+export function ago(ms: number | undefined, now: number = Date.now()): string {
+  if (!ms) return "never";
+  const m = Math.round((now - ms) / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m}m ago`;
+  if (m < 48 * 60) return `${Math.round(m / 60)}h ago`;
+  return `${Math.round(m / 1440)}d ago`;
+}

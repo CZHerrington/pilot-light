@@ -10,7 +10,7 @@ export const STATUS_META: Record<Status, { label: string; led: string; ui: strin
   // sick and pto are deliberately one status, nobody needs their sick days on display
   out: { label: "Out", led: "FF0000", ui: "#d23f3f" },
   // ws2812 "yellow" at ffff00 reads lime, pull green down for amber
-  conference: { label: "Conference", led: "FF9000", ui: "#d99400" },
+  conference: { label: "Conference", led: "FF8000", ui: "#d99400" },
   off: { label: "Off", led: "000000", ui: "#8a8f98" },
 };
 
@@ -35,3 +35,6 @@ export interface Person {
 }
 
 export const DEFAULT_WEEKLY: Status[] = ["off", "office", "office", "office", "office", "office", "off"];
+
+// lights poll every 10 min, so 30 min of silence = missed ~3 polls
+export const DEVICE_STALE_MS = 30 * 60 * 1000;
