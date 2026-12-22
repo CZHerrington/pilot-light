@@ -9,6 +9,7 @@
 #include <esp_task_wdt.h>
 #include <stdarg.h>
 #include <time.h>
+#include <atomic>
 
 #include "secrets.h"  // copy secrets.example.h -> secrets.h
 #include "roots.h"
@@ -37,14 +38,32 @@
 #endif
 
 // ws2812 at full blast is a flashlight, keep it civil
-#define BRIGHTNESS 200  // 0-255
+#define BRIGHTNESS 255  // 0-255
 
-static const uint32_t POLL_MS        = 10UL * 60UL * 1000UL;  // 10 min
-static const uint32_t RETRY_MS       = 60UL * 1000UL;         // retry faster after a miss
+// the server paces checks via an x-poll header: every minute by day, every 30 min overnight
+// DEFAULT_POLL_MS is only for a server that doesn't send it, and whatever it says gets clamped
+static const uint32_t DEFAULT_POLL_MS = 60UL * 1000UL;
+static const uint32_t MIN_POLL_MS    = 15UL * 1000UL;
+static const uint32_t MAX_POLL_MS    = 60UL * 60UL * 1000UL;
+static const uint32_t RETRY_MS       = 60UL * 1000UL;         // retry sooner after a miss
 static const uint8_t  FAILS_TO_STALE = 3;                     // ~3 min of misses before we admit it
 static const uint32_t WIFI_REBOOT_MS = 15UL * 60UL * 1000UL;  // no wifi this long -> reboot
 static const uint32_t DIAG_MS        = 60UL * 1000UL;         // status dump cadence while a monitor is attached
 static const time_t   CLOCK_VALID    = 1700000000;            // anything before late 2023 means ntp hasn't synced
+
+// while a check is in flight the led pulses from whatever it was showing to CHECK_COLOR and back
+// white = network activity, same as joining wifi. override in secrets.h
+#ifndef CHECK_COLOR
+  #define CHECK_COLOR 0xFFFFFF
+#endif
+static const uint32_t CHECK_PULSE_MS = 600;  // one fade out to white and back
+static const uint32_t CHECK_PULSES   = 2;    // a fast check still gets this many
+
+// boot button on the devkit: press = check now, no reboot
+// reset (en) is a hardware reset the sketch can't see, but it checks right after booting anyway
+#ifndef CHECK_BUTTON_PIN
+  #define CHECK_BUTTON_PIN 0
+#endif
 
 // posix tz for log timestamps only, tls uses utc either way. override in secrets.h if not eastern
 #ifndef LOG_TZ
@@ -59,6 +78,13 @@ static uint32_t wifiLostAt   = 0;
 static bool     haveColor    = false;
 static bool     clockTried   = false;
 static bool     unauthorized = false;  // last http answer was 401, token needs replacing
+static uint32_t pollMs       = DEFAULT_POLL_MS;  // interval the server last asked for
+static volatile bool checkRequested = false;    // set by the boot button isr
+static TaskHandle_t  ledTaskHandle  = nullptr;
+
+// up here, not in the led section: the arduino preprocessor puts its generated prototypes
+// above the first function, so types they mention have to be declared before that
+enum LedMode : uint8_t { LED_BLANK, LED_JOINING, LED_STALE, LED_UNAUTHORIZED, LED_STATUS };
 
 // diagnostics, kept with no monitor attached so plugging in later still shows what went wrong
 static char     lastErr[160] = "none";
@@ -80,7 +106,8 @@ static void step(const char *s) {
   crumbMagic = CRUMB_MAGIC;
 }
 
-static const uint32_t WDT_MS = 60UL * 1000UL;  // longest legit block is a poll, ~30s worst case
+// watches the loop task and the led task. longest legit block is a poll, ~30s worst case
+static const uint32_t WDT_MS = 60UL * 1000UL;
 
 // ---------- logging ----------
 
@@ -162,6 +189,138 @@ static const char *authName(wifi_auth_mode_t a) {
   }
 }
 
+// ---------- led ----------
+
+// the pixel belongs to ledTask, so network work in loop() (tls handshakes, dns, a slow server) never
+// freezes the animation. loop() only publishes what to show. nothing else may call writeLed
+
+// mode in the top byte, status color in the low 24 bits, so one atomic word carries both
+static std::atomic<uint32_t> ledState{0};
+static std::atomic<bool>     ledChecking{false};
+
+static void showLed(LedMode mode, uint32_t rgb = 0) {
+  ledState.store(((uint32_t)mode << 24) | (rgb & 0xFFFFFF));
+}
+
+static const char *ledModeName(LedMode m) {
+  switch (m) {
+    case LED_JOINING:      return "white, joining wifi / first check";
+    case LED_STALE:        return "stale purple";
+    case LED_UNAUTHORIZED: return "purple/red, token rejected";
+    case LED_STATUS:       return "status";
+    default:               return "blank";
+  }
+}
+
+// 0xRRGGBB at level/255
+static uint32_t scaleRgb(uint32_t rgb, uint8_t level) {
+  uint32_t r = ((rgb >> 16) & 0xFF) * level / 255;
+  uint32_t g = ((rgb >> 8) & 0xFF) * level / 255;
+  uint32_t b = (rgb & 0xFF) * level / 255;
+  return (r << 16) | (g << 8) | b;
+}
+
+// per channel a..b, w 0..1
+static uint32_t mixRgb(uint32_t a, uint32_t b, float w) {
+  uint32_t out = 0;
+  for (int shift = 16; shift >= 0; shift -= 8) {
+    float ca = (a >> shift) & 0xFF, cb = (b >> shift) & 0xFF;
+    out |= (uint32_t)(ca + (cb - ca) * w + 0.5f) << shift;
+  }
+  return out;
+}
+
+static void writeLed(uint32_t rgb) {
+  rgbLedWrite(LED_PIN, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+
+// frames: each returns this instant's color, already scaled. ledTask mixes and writes
+
+// cubed curve because the led is linear and eyes aren't. a linear ramp at high brightness reads as solid
+static float breathPhase(uint32_t periodMs) {
+  float phase = (millis() % periodMs) / (float)periodMs;
+  return 0.5f - 0.5f * cosf(phase * 2.0f * PI);  // 0..1..0
+}
+
+static uint32_t breatheFrame(uint32_t rgb, uint32_t periodMs, uint8_t minLevel = 4) {
+  float k = breathPhase(periodMs);
+  return scaleRgb(rgb, (uint8_t)(minLevel + k * k * k * (BRIGHTNESS - minLevel)));
+}
+
+// slow purple breathe = "i'm not getting answers, don't trust me"
+static uint32_t staleFrame() {
+  return breatheFrame(0x8000FF, 4000);
+}
+
+// dim purple swelling to bright red = "server says my token is bad, make a new one"
+// hue follows the plain phase so it isn't purple most of the cycle, brightness keeps the cubed curve
+static uint32_t unauthorizedFrame() {
+  float k = breathPhase(4000);
+  uint8_t r = 0x80 + k * (0xFF - 0x80);
+  uint8_t b = 0xFF * (1.0f - k);
+  return scaleRgb(((uint32_t)r << 16) | b, (uint8_t)(4 + k * k * k * (BRIGHTNESS - 4)));
+}
+
+static uint32_t modeFrame(LedMode mode, uint32_t rgb) {
+  switch (mode) {
+    case LED_JOINING:      return breatheFrame(0xFFFFFF, 2000);  // quicker white breathe
+    case LED_STALE:        return staleFrame();
+    case LED_UNAUTHORIZED: return unauthorizedFrame();
+    // gentle 60-100% breathe so it reads as alive, not a different state
+    case LED_STATUS:       return breatheFrame(rgb, 6000, BRIGHTNESS * 3 / 5);
+    default:               return 0x000000;
+  }
+}
+
+static void ledTask(void *) {
+  esp_task_wdt_add(NULL);   // a stuck led task reboots too
+  bool     pulsing = false; // check indicator on
+  bool     ending  = false; // check finished, playing out the last pulse
+  uint32_t from    = 0;     // when the indicator started
+  uint32_t until   = 0;     // when it stops, once ending
+  for (;;) {
+    esp_task_wdt_reset();
+    uint32_t now = millis();
+    if (ledChecking.load()) {
+      if (!pulsing) {
+        pulsing = true;
+        from = now;
+      }
+      ending = false;
+    } else if (pulsing && !ending) {
+      // stop on a whole pulse so it never snaps back mid-fade, and never before CHECK_PULSES
+      uint32_t pulses = (now - from) / CHECK_PULSE_MS + 1;
+      until = from + (pulses < CHECK_PULSES ? CHECK_PULSES : pulses) * CHECK_PULSE_MS;
+      ending = true;
+    }
+    if (ending && (int32_t)(now - until) >= 0) pulsing = ending = false;
+
+    uint32_t s = ledState.load();
+    uint32_t frame = modeFrame((LedMode)(s >> 24), s & 0xFFFFFF);
+    if (pulsing) {
+      // cosine 0..1..0 each pulse, so it leaves and lands on the status color smoothly
+      float phase = ((now - from) % CHECK_PULSE_MS) / (float)CHECK_PULSE_MS;
+      float w = 0.5f - 0.5f * cosf(phase * 2.0f * PI);
+      frame = mixRgb(frame, scaleRgb(CHECK_COLOR, BRIGHTNESS * 3 / 5), w);
+    }
+    writeLed(frame);
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// what loop() wants shown, from the poll state
+static void publishLed() {
+  // a 401 is definitive, show it right away instead of waiting out FAILS_TO_STALE
+  if (unauthorized) showLed(LED_UNAUTHORIZED);
+  else if (haveColor && failCount < FAILS_TO_STALE) showLed(LED_STATUS, currentColor);
+  else if (!haveColor && failCount == 0) showLed(LED_JOINING);  // booting, first answer not in yet
+  else showLed(LED_STALE);
+}
+
+static void IRAM_ATTR onCheckButton() {
+  checkRequested = true;
+}
+
 // full snapshot, printed when a monitor attaches and every DIAG_MS after
 static void printDiag() {
   LOG("---- diag: up %lus, last boot: %s\n", (unsigned long)(millis() / 1000), resetReason());
@@ -179,50 +338,18 @@ static void printDiag() {
       API_HTTPS ? "https" : "http", API_HOST, API_PORT,
       (unsigned long)pollsOk, (unsigned long)pollsFailed, ago(lastOkAt).c_str(), failCount);
   uint32_t since = millis() - lastPoll;
-  LOG("next: poll in %lus\n", (unsigned long)(since >= nextPollIn ? 0 : (nextPollIn - since) / 1000));
-  if (unauthorized) LOG("led:  purple/red, token rejected\n");
-  else if (haveColor && failCount < FAILS_TO_STALE) LOG("led:  %06lX\n", (unsigned long)currentColor);
-  else LOG("led:  stale purple\n");
-  // min free dropping across dumps = leak. stack is what's left of the loop task's, in bytes
-  LOG("mem:  heap free %lu, min %lu, largest block %lu, loop stack left %lu\n",
+  LOG("next: poll in %lus, server pace every %lus\n",
+      (unsigned long)(since >= nextPollIn ? 0 : (nextPollIn - since) / 1000), (unsigned long)(pollMs / 1000));
+  uint32_t led = ledState.load();
+  LedMode mode = (LedMode)(led >> 24);
+  if (mode == LED_STATUS) LOG("led:  status %06lX\n", (unsigned long)(led & 0xFFFFFF));
+  else LOG("led:  %s\n", ledModeName(mode));
+  // min free dropping across dumps = leak. stack numbers are what's left of each task's, in bytes
+  LOG("mem:  heap free %lu, min %lu, largest block %lu, stack left loop %lu led %lu\n",
       (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
-      (unsigned long)ESP.getMaxAllocHeap(), (unsigned long)uxTaskGetStackHighWaterMark(NULL));
+      (unsigned long)ESP.getMaxAllocHeap(), (unsigned long)uxTaskGetStackHighWaterMark(NULL),
+      (unsigned long)(ledTaskHandle ? uxTaskGetStackHighWaterMark(ledTaskHandle) : 0));
   LOG("last err: %s (%s)\n----\n", lastErr, ago(lastErrAt).c_str());
-}
-
-// ---------- led ----------
-
-static void setLed(uint32_t rgb, uint8_t level = BRIGHTNESS) {
-  uint8_t r = ((rgb >> 16) & 0xFF) * level / 255;
-  uint8_t g = ((rgb >> 8) & 0xFF) * level / 255;
-  uint8_t b = (rgb & 0xFF) * level / 255;
-  rgbLedWrite(LED_PIN, r, g, b);
-}
-
-// one frame of a breathe up to BRIGHTNESS, call it every ~20ms
-// cubed curve because the led is linear and eyes aren't. a linear ramp at high brightness reads as solid
-static float breathPhase(uint32_t periodMs) {
-  float phase = (millis() % periodMs) / (float)periodMs;
-  return 0.5f - 0.5f * cosf(phase * 2.0f * PI);  // 0..1..0
-}
-
-static void breathe(uint32_t rgb, uint32_t periodMs, uint8_t minLevel = 4) {
-  float k = breathPhase(periodMs);
-  setLed(rgb, (uint8_t)(minLevel + k * k * k * (BRIGHTNESS - minLevel)));
-}
-
-// slow purple breathe = "i'm not getting answers, don't trust me"
-static void renderStale() {
-  breathe(0x8000FF, 4000);
-}
-
-// dim purple swelling to bright red = "server says my token is bad, make a new one"
-// hue follows the plain phase so it isn't purple most of the cycle, brightness keeps the cubed curve
-static void renderUnauthorized() {
-  float k = breathPhase(4000);
-  uint8_t r = 0x80 + k * (0xFF - 0x80);
-  uint8_t b = 0xFF * (1.0f - k);
-  setLed(((uint32_t)r << 16) | b, (uint8_t)(4 + k * k * k * (BRIGHTNESS - 4)));
 }
 
 // ---------- network ----------
@@ -282,11 +409,11 @@ static void connectWifi() {
   // iot networks often want the mac registered, so print it up front
   LOG("wifi: connecting to %s as %s, mac %s\n", WIFI_SSID, DEVICE_HOSTNAME, WiFi.macAddress().c_str());
 
+  showLed(LED_JOINING);
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
-    // quicker white breathe while connecting
-    breathe(0xFFFFFF, 2000);
-    delay(20);
+    esp_task_wdt_reset();
+    delay(50);
   }
   if (WiFi.status() == WL_CONNECTED) {
     LOG("wifi: up in %lums\n", (unsigned long)(millis() - start));
@@ -349,12 +476,15 @@ static bool pollStatus() {
   // so reading the response can't sit on a kept-alive socket
   http.useHTTP10(true);
   http.setReuse(false);
-  http.setUserAgent("office-light/1");
+  // /2 = honors x-poll. the server uses it to know how often to expect this light
+  http.setUserAgent("office-light/2");
   if (!http.begin(client, API_HOST, API_PORT, "/api/status", API_HTTPS)) {
     fail("http: begin failed");
     return false;
   }
   http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
+  static const char *KEEP_HEADERS[] = {"x-poll"};
+  http.collectHeaders(KEEP_HEADERS, 1);
 
   step("poll:get");
   int code = http.GET();
@@ -364,6 +494,7 @@ static bool pollStatus() {
   if (code < 0) client.lastError(tlsErr, sizeof(tlsErr));  // mbedtls detail, e.g. cert verify failed
 #endif
   String body = code > 0 ? http.getString() : String();
+  String pollHeader = http.header("x-poll");
   step("poll:end");
   http.end();
   body.trim();
@@ -392,6 +523,11 @@ static bool pollStatus() {
     return false;
   }
 
+  // seconds until the next check. missing or junk = the default, anything else clamped
+  long secs = pollHeader.toInt();
+  uint32_t askMs = (secs > 0 && secs <= 86400L) ? (uint32_t)secs * 1000UL : DEFAULT_POLL_MS;
+  pollMs = askMs < MIN_POLL_MS ? MIN_POLL_MS : askMs > MAX_POLL_MS ? MAX_POLL_MS : askMs;
+
   LOG("poll: ok %06lX in %lums\n", (unsigned long)color, ms);
   currentColor = color;
   haveColor = true;
@@ -402,6 +538,16 @@ static bool pollStatus() {
 // ---------- main ----------
 
 void setup() {
+  // watchdog before anything slow. a hang in loop() or the led task reboots after WDT_MS
+  // instead of freezing the light forever. idle_core_mask 0 = only watch tasks we add
+  esp_task_wdt_config_t wdt = { .timeout_ms = WDT_MS, .idle_core_mask = 0, .trigger_panic = true };
+  if (esp_task_wdt_reconfigure(&wdt) != ESP_OK) esp_task_wdt_init(&wdt);
+  esp_task_wdt_add(NULL);
+
+  // the led task owns the pixel from here, which also blanks whatever color a reset left latched
+  // same core as loop() at a higher priority: it preempts a cpu-bound tls handshake, and stays off the wifi core
+  xTaskCreatePinnedToCore(ledTask, "led", 4096, nullptr, 2, &ledTaskHandle, ARDUINO_RUNNING_CORE);
+
 #if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
   Serial.setTxBufferSize(2048);  // default 256 truncates the diag dump, must be set before begin
 #endif
@@ -412,7 +558,6 @@ void setup() {
   for (uint32_t t = millis(); !Serial && millis() - t < 3000;) delay(10);
 #endif
   delay(200);
-  setLed(0x000000);
   LOG("office-light boot, last reset: %s, api %s://%s:%d\n",
       resetReason(), API_HTTPS ? "https" : "http", API_HOST, API_PORT);
 
@@ -425,14 +570,11 @@ void setup() {
   }
   step("boot");
 
+  pinMode(CHECK_BUTTON_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(CHECK_BUTTON_PIN), onCheckButton, FALLING);
+
   WiFi.onEvent(onWifiEvent);
   connectWifi();
-
-  // watch the loop task: a hang reboots after WDT_MS instead of freezing the light forever
-  // idle_core_mask 0 = only watch tasks we add, not the idle tasks
-  esp_task_wdt_config_t wdt = { .timeout_ms = WDT_MS, .idle_core_mask = 0, .trigger_panic = true };
-  if (esp_task_wdt_reconfigure(&wdt) != ESP_OK) esp_task_wdt_init(&wdt);
-  esp_task_wdt_add(NULL);
 }
 
 void loop() {
@@ -448,6 +590,12 @@ void loop() {
   }
   serialWas = serialNow;
 
+  if (checkRequested) {
+    checkRequested = false;
+    LOG("button: check now\n");
+    nextPollIn = 0;
+  }
+
   if (WiFi.status() != WL_CONNECTED) {
     if (!wifiLostAt) wifiLostAt = now ? now : 1;
     if (now - wifiLostAt > WIFI_REBOOT_MS) {
@@ -455,18 +603,19 @@ void loop() {
       Serial.flush();
       ESP.restart();
     }
+    showLed(LED_STALE);
     step("wifi:reconnect");
     WiFi.reconnect();  // esp-idf does most of this anyway, belt and suspenders
-    // keep animating through the 2s backoff instead of one frame per retry
-    step("led:nowifi");
+    // 2s backoff. the led task keeps animating on its own
+    step("wifi:backoff");
     for (uint32_t t = millis(); millis() - t < 2000;) {
       esp_task_wdt_reset();
-      renderStale();
       delay(20);
     }
     return;
   }
   wifiLostAt = 0;
+  publishLed();
 
   // first time we have wifi, boot may have come up without it
   if (!clockTried) {
@@ -476,10 +625,14 @@ void loop() {
 
   if (now - lastPoll >= nextPollIn) {
     lastPoll = now;
-    if (pollStatus()) {
+    ledChecking.store(true);
+    bool ok = pollStatus();
+    ledChecking.store(false);
+    checkRequested = false;  // a press during the check (or its bounce) is already answered
+    if (ok) {
       pollsOk++;
       failCount = 0;
-      nextPollIn = POLL_MS;
+      nextPollIn = pollMs;
     } else {
       pollsFailed++;
       if (failCount < 255) failCount++;
@@ -488,16 +641,7 @@ void loop() {
     LOG("poll: next in %lus\n", (unsigned long)(nextPollIn / 1000));
   }
 
-  // a 401 is definitive, show it right away instead of waiting out FAILS_TO_STALE
-  step("led");
-  if (unauthorized) {
-    renderUnauthorized();
-  } else if (!haveColor || failCount >= FAILS_TO_STALE) {
-    renderStale();
-  } else {
-    // gentle 60-100% breathe so it reads as alive, not a different state
-    breathe(currentColor, 6000, BRIGHTNESS * 3 / 5);
-  }
+  publishLed();
 
   step("idle");
   delay(20);

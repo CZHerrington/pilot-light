@@ -1,6 +1,7 @@
 #pragma once
 // copy to secrets.h and fill in. secrets.h is gitignored
-// todo: wifi values below are real, swap for placeholders before this repo goes anywhere
+// todo (high priority): wifi values below are real and committed since cd27e79. swapping them for
+// placeholders isn't enough, git history has to be rewritten before any push. see README
 
 #define WIFI_SSID       "your-wifi-name"
 #define WIFI_PASS       "your-wifi-password"
