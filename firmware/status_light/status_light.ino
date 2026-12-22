@@ -46,7 +46,8 @@ static const uint32_t DEFAULT_POLL_MS = 60UL * 1000UL;
 static const uint32_t MIN_POLL_MS    = 15UL * 1000UL;
 static const uint32_t MAX_POLL_MS    = 60UL * 60UL * 1000UL;
 static const uint32_t RETRY_MS       = 60UL * 1000UL;         // retry sooner after a miss
-static const uint8_t  FAILS_TO_STALE = 3;                     // ~3 min of misses before we admit it
+static const uint8_t  FAILS_TO_STALE = 3;                     // ~3 min of misses before we admit it, ~4 if every handshake stalls
+static const uint32_t WIFI_RETRY_MS  = 10UL * 1000UL;         // gap between reconnect attempts
 static const uint32_t WIFI_REBOOT_MS = 15UL * 60UL * 1000UL;  // no wifi this long -> reboot
 static const uint32_t DIAG_MS        = 60UL * 1000UL;         // status dump cadence while a monitor is attached
 static const time_t   CLOCK_VALID    = 1700000000;            // anything before late 2023 means ntp hasn't synced
@@ -106,8 +107,13 @@ static void step(const char *s) {
   crumbMagic = CRUMB_MAGIC;
 }
 
-// watches the loop task and the led task. longest legit block is a poll, ~30s worst case
-static const uint32_t WDT_MS = 60UL * 1000UL;
+// how long a tls handshake can stall before the poll counts as a miss
+static const uint32_t TLS_HANDSHAKE_S = 15;
+
+// watches the loop task and the led task. longest legit block is a poll: the handshake limit plus
+// ~1 min of dns, connect and read timeouts. keep this above that or a stall reboots instead of going stale
+static const uint32_t WDT_MS = 2UL * 60UL * 1000UL;
+static_assert(WDT_MS >= (TLS_HANDSHAKE_S + 60) * 1000UL, "watchdog would fire mid-handshake");
 
 // ---------- logging ----------
 
@@ -460,6 +466,7 @@ static bool pollStatus() {
 
 #if API_HTTPS
   WiFiClientSecure client;
+  client.setHandshakeTimeout(TLS_HANDSHAKE_S);  // seconds, not ms
   #if INSECURE_TLS
   client.setInsecure();  // poc only, don't ship this
   #else
@@ -606,9 +613,10 @@ void loop() {
     showLed(LED_STALE);
     step("wifi:reconnect");
     WiFi.reconnect();  // esp-idf does most of this anyway, belt and suspenders
-    // 2s backoff. the led task keeps animating on its own
+    // reconnect drops a link that's still waiting on dhcp, so leave it time to get an ip
+    // the led task keeps animating on its own
     step("wifi:backoff");
-    for (uint32_t t = millis(); millis() - t < 2000;) {
+    for (uint32_t t = millis(); millis() - t < WIFI_RETRY_MS;) {
       esp_task_wdt_reset();
       delay(20);
     }

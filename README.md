@@ -76,7 +76,7 @@ buttons: **boot** = check now, no reboot. **reset** = full reboot, which checks 
 
 ## gotchas
 
-- **tls**: `roots.h` has isrg x1 + x2. confirm your host actually chains to one of them (`openssl s_client -showcerts`), especially on a custom domain
+- **tls**: `roots.h` has isrg x1 + x2 and gts r1 + r4. confirm your host actually chains to one of them (`openssl s_client -showcerts`), especially on a custom domain
 - **ntp**: cert validation wants a real clock. if the guest net blocks udp 123 the serial log will say so
 - **led pin**: 48 on most s3 devkitc-1 clones, 38 on rev 1.1. set `LED_PIN` in secrets.h if it's dark
 - **vercel hobby is personal/non-commercial only**. an internal glock tool is commercial, so this belongs on a pro/team account
