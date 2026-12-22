@@ -1,10 +1,10 @@
 import { Redis } from "@upstash/redis";
-import type { Person } from "./status.ts";
+import type { Person, Seen } from "./status.ts";
 
 // three hashes, that's the whole schema:
 //   ol:people  id    -> Person json
 //   ol:devices token -> person id
-//   ol:seen    token -> last poll ms
+//   ol:seen    token -> { at, led, poll } of the last poll
 // per-person fields so two people editing at once don't stomp each other
 
 const P = process.env.KV_PREFIX || "ol:";
@@ -21,8 +21,13 @@ export interface Store {
   devicePerson(token: string): Promise<string | null>;
   putDevice(token: string, personId: string): Promise<void>;
   deleteDevice(token: string): Promise<void>;
-  touchDevice(token: string): Promise<void>;
-  lastSeen(): Promise<Record<string, number>>;
+  touchDevice(token: string, led: string, poll: number): Promise<void>;
+  lastSeen(): Promise<Record<string, Seen>>;
+}
+
+// entries written before the led was recorded are bare ms
+export function normalizeSeen(raw: Record<string, Seen | number>): Record<string, Seen> {
+  return Object.fromEntries(Object.entries(raw).map(([t, v]) => [t, typeof v === "number" ? { at: v } : v]));
 }
 
 function redisStore(redis: Redis): Store {
@@ -61,18 +66,18 @@ function redisStore(redis: Redis): Store {
     async deleteDevice(token) {
       await redis.multi().hdel(DEVICES, token).hdel(SEEN, token).exec();
     },
-    async touchDevice(token) {
-      await redis.hset(SEEN, { [token]: Date.now() });
+    async touchDevice(token, led, poll) {
+      await redis.hset(SEEN, { [token]: { at: Date.now(), led, poll } });
     },
     async lastSeen() {
-      return (await redis.hgetall<Record<string, number>>(SEEN)) ?? {};
+      return normalizeSeen((await redis.hgetall<Record<string, Seen | number>>(SEEN)) ?? {});
     },
   };
 }
 
 // local dev without redis. dies with the process, and isn't shared across serverless instances
 function memoryStore(): Store {
-  const g = globalThis as unknown as { __olMem?: { people: Map<string, Person>; devices: Map<string, string>; seen: Map<string, number> } };
+  const g = globalThis as unknown as { __olMem?: { people: Map<string, Person>; devices: Map<string, string>; seen: Map<string, Seen> } };
   const m = (g.__olMem ??= { people: new Map(), devices: new Map(), seen: new Map() });
   const clone = <T>(v: T): T => structuredClone(v);
   return {
@@ -108,8 +113,8 @@ function memoryStore(): Store {
       m.devices.delete(token);
       m.seen.delete(token);
     },
-    async touchDevice(token) {
-      m.seen.set(token, Date.now());
+    async touchDevice(token, led, poll) {
+      m.seen.set(token, { at: Date.now(), led, poll });
     },
     async lastSeen() {
       return Object.fromEntries(m.seen);

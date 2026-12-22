@@ -16,7 +16,8 @@ export function resolve(p: Person, date: string): Resolved {
 }
 
 // remove date from every override, splitting ranges that straddle it
-export function clearDay(overrides: Override[], date: string): Override[] {
+// the right half gets a fresh id, a derived one collides when the same range is split twice
+export function clearDay(overrides: Override[], date: string, newId: () => string = () => crypto.randomUUID().slice(0, 8)): Override[] {
   const out: Override[] = [];
   for (const o of overrides) {
     if (date < o.start || date > o.end) {
@@ -24,7 +25,7 @@ export function clearDay(overrides: Override[], date: string): Override[] {
       continue;
     }
     if (o.start < date) out.push({ ...o, end: addDays(date, -1) });
-    if (date < o.end) out.push({ ...o, id: o.id + "b", start: addDays(date, 1) });
+    if (date < o.end) out.push({ ...o, id: newId(), start: addDays(date, 1) });
   }
   return out;
 }

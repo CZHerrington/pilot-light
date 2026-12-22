@@ -36,5 +36,10 @@ export interface Person {
 
 export const DEFAULT_WEEKLY: Status[] = ["off", "office", "office", "office", "office", "office", "off"];
 
-// lights poll every 10 min, so 30 min of silence = missed ~3 polls
-export const DEVICE_STALE_MS = 30 * 60 * 1000;
+// last poll per device: when, the color it was handed, and how long it was told to wait (lib/poll.ts)
+// led and poll are missing on entries written before they were recorded
+export interface Seen {
+  at: number;
+  led?: string;
+  poll?: number;
+}

@@ -5,13 +5,14 @@ import { setDayAction, type ActionResult } from "./actions.ts";
 import { toast } from "./toast.tsx";
 import { STATUSES, STATUS_META, type Status } from "@/lib/status.ts";
 
-// run an action and toast on failure. a throw here means the request itself died (server down, crashed)
+// run an action and toast on failure. a throw here means the request itself died: offline, server down,
+// or a tab left open across a deploy calling an action the new build doesn't have
 async function call(fn: () => Promise<ActionResult>): Promise<ActionResult> {
   let r: ActionResult;
   try {
     r = await fn();
   } catch {
-    r = { ok: false, error: "Couldn't reach the server. Check it's running and try again." };
+    r = { ok: false, error: "Couldn't save. Reload the page and try again." };
   }
   if (!r.ok) toast(r.error);
   return r;

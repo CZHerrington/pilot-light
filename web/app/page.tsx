@@ -1,6 +1,6 @@
 import Link from "next/link";
-import { addRangeAction, deleteOverrideAction } from "./actions.ts";
-import { ActionForm, CellSelect } from "./ui.tsx";
+import { CellSelect } from "./ui.tsx";
+import { RangeForm, UpcomingList } from "./parts.tsx";
 import { getStore } from "@/lib/store.ts";
 import { resolve } from "@/lib/resolve.ts";
 import { STATUSES, STATUS_META, type Status } from "@/lib/status.ts";
@@ -68,7 +68,9 @@ export default async function Board({ searchParams }: { searchParams: Promise<{ 
             <tbody>
               {people.map((p) => (
                 <tr key={p.id}>
-                  <th scope="row">{p.name}</th>
+                  <th scope="row">
+                    <Link href={`/p/${p.id}`}>{p.name}</Link>
+                  </th>
                   {days.map((d) => {
                     const r = resolve(p, d);
                     return (
@@ -94,45 +96,13 @@ export default async function Board({ searchParams }: { searchParams: Promise<{ 
 
       <section>
         <h2>Add a stretch</h2>
-        <ActionForm action={addRangeAction} className="range" resetOnSuccess>
-          <select name="person" required>
-            {people.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          <select name="status" defaultValue="out">
-            {STATUSES.filter((s) => s !== "off").map((s) => (
-              <option key={s} value={s}>
-                {STATUS_META[s].label}
-              </option>
-            ))}
-          </select>
-          <input type="date" name="start" required defaultValue={today} />
-          <input type="date" name="end" defaultValue={today} />
-          <input name="note" placeholder="note (optional)" maxLength={80} />
-          <button type="submit">Add</button>
-        </ActionForm>
+        <RangeForm people={people} today={today} />
       </section>
 
       {upcoming.length > 0 && (
         <section>
           <h2>Current &amp; upcoming</h2>
-          <ul className="upcoming">
-            {upcoming.map(({ p, o }) => (
-              <li key={p.id + o.id}>
-                <span className="dot" style={{ "--c": STATUS_META[o.status].ui } as React.CSSProperties} />
-                <span>
-                  <b>{p.name}</b> · {STATUS_META[o.status].label} · {o.start === o.end ? shortLabel(o.start) : `${shortLabel(o.start)} → ${shortLabel(o.end)}`}
-                  {o.note && <em> · {o.note}</em>}
-                </span>
-                <ActionForm action={deleteOverrideAction.bind(null, p.id, o.id)}>
-                  <button type="submit" className="link">remove</button>
-                </ActionForm>
-              </li>
-            ))}
-          </ul>
+          <UpcomingList items={upcoming} />
         </section>
       )}
     </>

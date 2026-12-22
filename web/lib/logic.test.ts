@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { clearDay, prune, resolve, setDay } from "./resolve.ts";
-import { DEFAULT_WEEKLY, type Person } from "./status.ts";
+import { DEFAULT_WEEKLY, STATUSES, STATUS_META, type Override, type Person } from "./status.ts";
+import { DAY_POLL_S, honorsPoll, LEGACY_POLL_S, NIGHT_POLL_S, pollSeconds, staleAfterMs } from "./poll.ts";
 import { addDays, isISODate, mondayOf, todayISO, weekdayOf } from "./time.ts";
 import { ipAllowed, parseAllowlist } from "./ip.ts";
+import { lights } from "./lights.ts";
+import { normalizeSeen } from "./store.ts";
 
 const zach = (): Person => ({
   id: "z",
@@ -33,6 +36,14 @@ test("clearDay splits a range", () => {
   assert.deepEqual(r.map((x) => [x.start, x.end]), [["2026-10-19", "2026-10-20"], ["2026-10-22", "2026-10-23"]]);
   assert.deepEqual(clearDay(o, "2026-10-19").map((x) => [x.start, x.end]), [["2026-10-20", "2026-10-23"]]);
   assert.deepEqual(clearDay([{ ...o[0], end: "2026-10-19" }], "2026-10-19"), []);
+});
+
+test("splitting the same range twice keeps ids unique", () => {
+  let o: Override[] = [{ id: "a", status: "conference", start: "2026-10-19", end: "2026-10-23", createdAt: 1 }];
+  o = clearDay(o, "2026-10-22");
+  o = clearDay(o, "2026-10-20");
+  assert.deepEqual(o.map((x) => [x.start, x.end]), [["2026-10-19", "2026-10-19"], ["2026-10-21", "2026-10-21"], ["2026-10-23", "2026-10-23"]]);
+  assert.equal(new Set(o.map((x) => x.id)).size, 3);
 });
 
 test("setDay to the usual status leaves no override", () => {
@@ -78,4 +89,70 @@ test("ip allowlist", () => {
   assert.ok(!ipAllowed("198.51.100.8", l));
   assert.ok(ipAllowed("250.1.2.3", ["240.0.0.0/4"])); // high bit set, signed-int trap
   assert.ok(ipAllowed("8.8.8.8", ["0.0.0.0/0"]));
+});
+
+test("light sync state", () => {
+  const now = Date.parse("2026-10-19T14:00:00Z");
+  const devices = { t1: "z", t2: "z", t3: "z", t4: "z", t5: "gone" };
+  const seen = {
+    t1: { at: now - 60_000, led: "0000FF" }, // monday = office, caught up
+    t2: { at: now - 60_000, led: "00FF00" }, // still showing remote
+    t3: { at: now - staleAfterMs() - 1, led: "00FF00" }, // stale, so not "pending"
+    t4: { at: now - 60_000 }, // entry from before the led was recorded
+  };
+  const by = Object.fromEntries(lights(devices, seen, [zach()], "2026-10-19", now).map((l) => [l.token, l]));
+  assert.deepEqual([by.t1.fresh, by.t1.pending, by.t1.expected, by.t1.showing], [true, false, "office", "office"]);
+  assert.deepEqual([by.t2.pending, by.t2.showing], [true, "remote"]);
+  assert.deepEqual([by.t3.fresh, by.t3.pending], [false, false]);
+  assert.deepEqual([by.t4.fresh, by.t4.pending, by.t4.showing], [true, false, undefined]);
+  assert.deepEqual([by.t5.name, by.t5.fresh, by.t5.expected], ["unknown", false, "off"]);
+});
+
+// the firmware only accepts exactly six hex digits, and must be able to tell statuses apart
+test("device contract: every led is RRGGBB and unique", () => {
+  for (const s of STATUSES) assert.match(STATUS_META[s].led, /^[0-9A-F]{6}$/);
+  assert.equal(new Set(STATUSES.map((s) => STATUS_META[s].led)).size, STATUSES.length);
+});
+
+// prod redis still holds bare-ms entries from before the led was recorded
+test("seen entries: old and new formats", () => {
+  assert.deepEqual(normalizeSeen({ a: 123, b: { at: 456, led: "FF0000" } }), { a: { at: 123 }, b: { at: 456, led: "FF0000" } });
+});
+
+// instants by new york wall clock in winter (est, -05:00)
+const et = (hhmmss: string, day = "2026-12-14") => new Date(`${day}T${hhmmss}-05:00`);
+
+test("poll pace: every minute by day, 30 min overnight, never past 6am", () => {
+  assert.equal(pollSeconds(et("12:00:00")), DAY_POLL_S);
+  assert.equal(pollSeconds(et("06:00:00")), DAY_POLL_S);
+  assert.equal(pollSeconds(et("18:59:59")), DAY_POLL_S);
+  assert.equal(pollSeconds(et("19:00:00")), NIGHT_POLL_S);
+  assert.equal(pollSeconds(et("23:30:00")), NIGHT_POLL_S);
+  assert.equal(pollSeconds(et("02:00:00")), NIGHT_POLL_S);
+  assert.equal(pollSeconds(et("05:50:00")), 600); // wakes right at 6
+  assert.equal(pollSeconds(et("05:59:30")), DAY_POLL_S); // floor, never shorter than a day check
+  // summer time too: 12:00 edt is 16:00Z
+  assert.equal(pollSeconds(new Date("2026-07-01T16:00:00Z")), DAY_POLL_S);
+  assert.equal(pollSeconds(new Date("2026-07-01T23:30:00Z")), NIGHT_POLL_S); // 7:30pm edt
+});
+
+test("firmware version from user agent", () => {
+  assert.ok(honorsPoll("office-light/2"));
+  assert.ok(honorsPoll("office-light/10"));
+  assert.ok(!honorsPoll("office-light/1"));
+  assert.ok(!honorsPoll("curl/8.0"));
+  assert.ok(!honorsPoll(null));
+});
+
+test("staleness follows the interval the light was given", () => {
+  const now = Date.parse("2026-12-14T17:00:00Z");
+  const devices = { day: "z", night: "z", old: "z" };
+  const seen = {
+    day: { at: now - 5 * 60_000, led: "0000FF", poll: DAY_POLL_S }, // 5 min quiet on a 1 min pace = stale
+    night: { at: now - 45 * 60_000, led: "0000FF", poll: NIGHT_POLL_S }, // 45 min on a 30 min pace = fine
+    old: { at: now - 20 * 60_000, led: "0000FF" }, // pre-poll entry, judged on the old 10 min pace
+  };
+  const by = Object.fromEntries(lights(devices, seen, [zach()], "2026-12-14", now).map((l) => [l.token, l]));
+  assert.deepEqual([by.day.fresh, by.night.fresh, by.old.fresh], [false, true, true]);
+  assert.equal(by.old.poll, LEGACY_POLL_S);
 });

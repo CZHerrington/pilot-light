@@ -1,19 +1,17 @@
-import { addPersonAction, deletePersonAction, newDeviceAction, revokeDeviceAction, saveScheduleAction } from "../actions.ts";
+import Link from "next/link";
+import { addPersonAction, deletePersonAction, newDeviceAction, revokeDeviceAction } from "../actions.ts";
 import { ActionForm, ConfirmSubmit } from "../ui.tsx";
+import { ScheduleForm } from "../parts.tsx";
 import { getStore } from "@/lib/store.ts";
-import { DEVICE_STALE_MS, STATUSES, STATUS_META } from "@/lib/status.ts";
+import { staleAfterMs } from "@/lib/poll.ts";
 import { ago } from "@/lib/time.ts";
 
 export const dynamic = "force-dynamic";
 
-// display mon..sun, stored sun..sat
-const ORDER = [1, 2, 3, 4, 5, 6, 0];
-const DAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
 export default async function People() {
   const store = getStore();
   const [people, devices, seen] = await Promise.all([store.listPeople(), store.listDevices(), store.lastSeen()]);
-  const stale = Date.now() - DEVICE_STALE_MS;
+  const now = Date.now();
 
   return (
     <>
@@ -29,25 +27,10 @@ export default async function People() {
         const tokens = Object.keys(devices).filter((t) => devices[t] === p.id);
         return (
           <section key={p.id} className="person">
-            <ActionForm action={saveScheduleAction} className="schedule">
-              <input type="hidden" name="id" value={p.id} />
-              <input name="name" defaultValue={p.name} aria-label="name" className="name" />
-              <div className="week">
-                {ORDER.map((i) => (
-                  <label key={i}>
-                    <span>{DAY[i]}</span>
-                    <select name={`d${i}`} defaultValue={p.weekly[i]}>
-                      {STATUSES.map((s) => (
-                        <option key={s} value={s}>
-                          {STATUS_META[s].label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ))}
-              </div>
-              <button type="submit">Save</button>
-            </ActionForm>
+            <ScheduleForm p={p} />
+            <p className="hint">
+              <Link href={`/p/${p.id}`}>{p.name}’s page →</Link>
+            </p>
 
             <div className="devices">
               <h3>Lights</h3>
@@ -56,7 +39,7 @@ export default async function People() {
                 {tokens.map((t) => (
                   <li key={t}>
                     <code>{t}</code>
-                    <span className={(seen[t] ?? 0) < stale ? "bad" : "ok"}>{ago(seen[t])}</span>
+                    <span className={now - (seen[t]?.at ?? 0) < staleAfterMs(seen[t]?.poll) ? "ok" : "bad"}>{ago(seen[t]?.at)}</span>
                     <ActionForm action={revokeDeviceAction.bind(null, t)}>
                       <ConfirmSubmit message="Revoke this token? That light goes stale on its next poll.">revoke</ConfirmSubmit>
                     </ActionForm>

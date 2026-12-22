@@ -32,6 +32,7 @@ async function save(p: Person) {
 function refresh() {
   revalidatePath("/");
   revalidatePath("/people");
+  revalidatePath("/p/[id]", "page");
 }
 
 // refresh either way, so a page that went stale (e.g. dev store wiped) heals itself on the next click

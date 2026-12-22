@@ -9,6 +9,7 @@ per-desk status lights. esp32-s3 (arduino core 3.x) polls a next.js 16 app, gets
 
 ## device contract (don't break it)
 GET /api/status, Authorization: Bearer <token>, 200 body is exactly RRGGBB, anything else = failure
+optional x-poll response header = seconds until the next check, firmware clamps it and falls back to 60s
 
 ## decisions already made
 - sick and pto are one status ("out") on purpose

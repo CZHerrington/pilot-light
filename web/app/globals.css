@@ -141,10 +141,23 @@ button.danger:hover { color: var(--bad); }
   background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 7px 10px;
 }
 .ok { color: var(--ok); }
+.warn { color: #d99400; }
 .bad { color: var(--bad); }
 .del { margin-top: 12px; text-align: right; }
 
 form[data-pending] { opacity: .55; pointer-events: none; }
+
+/* person page: one column, sized for a phone */
+.who { font: 600 20px/1.2 var(--sans); text-transform: none; letter-spacing: -.01em; color: var(--fg); margin: 0 0 24px; }
+.lights { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; font-size: 13px; color: var(--muted); }
+.lights li { display: flex; align-items: center; gap: 10px; }
+.lights b { color: var(--fg); font-weight: 500; }
+.days { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-width: 420px; }
+.days li { display: grid; grid-template-columns: 76px 1fr; align-items: center; gap: 10px; }
+.days li[data-monday]:not(:first-child) { margin-top: 10px; }
+.days li > span { font: 500 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.days li[data-today] > span { color: var(--fg); }
+.days .cell { height: 36px; }
 
 /* header sync readout */
 .sync {
@@ -175,6 +188,12 @@ form[data-pending] { opacity: .55; pointer-events: none; }
   box-shadow: inset 0 0 0 1px var(--line-strong);
 }
 .sync-ticks i[data-fresh] { background: var(--c); box-shadow: none; }
+/* still showing an older color than the schedule says, catches up on its next poll */
+.sync-ticks i[data-pending] {
+  background: color-mix(in srgb, var(--c) 35%, transparent); box-shadow: inset 0 0 0 1px var(--c);
+  animation: tick-pending 2s ease-in-out infinite;
+}
+@keyframes tick-pending { 50% { opacity: .4; } }
 .sync-last { color: var(--faint); }
 @media (max-width: 560px) {
   .sync-label, .sync-last { display: none; }
@@ -214,5 +233,5 @@ form[data-pending] { opacity: .55; pointer-events: none; }
 .crash button { grid-column: 1 / -1; justify-self: start; margin-top: 6px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .sync-dot, .toast { animation: none; }
+  .sync-dot, .toast, .sync-ticks i { animation: none; }
 }
