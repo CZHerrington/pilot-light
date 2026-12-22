@@ -1,13 +1,5 @@
 # office-lights
 
-> **todo, high priority, before adding a remote or pushing anywhere:** `firmware/status_light/secrets.example.h`
-> holds the real wifi ssid/password, committed in `cd27e79` and kept on purpose for testing. swapping the values
-> isn't enough, every commit since still carries them. when testing is done:
-> 1. replace them with placeholders in `secrets.example.h`
-> 2. rewrite history so no commit contains them, e.g. `git filter-repo --replace-text <file listing the two values>`
->    (`brew install git-filter-repo`), then check with `git log -p --all -S '<password>'` that nothing comes back
-> 3. rotate the wifi password anyway if the repo was ever copied or shared before the rewrite
-
 per-desk status lights. esp32-s3 polls a tiny next.js app on vercel, gets back a hex color, shows it
 
 ```
