@@ -3,3 +3,5 @@ node_modules
 *.tsbuildinfo
 .env*
 firmware/**/secrets.h
+.DS_Store
+Claude outputs/

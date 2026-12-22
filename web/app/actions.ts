@@ -114,8 +114,11 @@ export async function deletePersonAction(personId: string): Promise<ActionResult
 
 export async function newDeviceAction(personId: string): Promise<ActionResult> {
   return run(async () => {
-    await mustGet(personId);
-    await getStore().putDevice(randomBytes(18).toString("base64url"), personId);
+    const p = await mustGet(personId);
+    // ascii only, it goes in an http header
+    const who = p.name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 4);
+    const secret = randomBytes(10).toString("hex").slice(0, 19);
+    await getStore().putDevice(`${who}.light.${secret}`, personId);
   });
 }
 

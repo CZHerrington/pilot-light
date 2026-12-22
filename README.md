@@ -1,84 +1,94 @@
 # office-lights
 
-per-desk status lights. esp32-s3 polls a tiny next.js app on vercel, gets back a hex color, shows it
+Desk status lights. An ESP32-S3 polls a Next.js app for a color and shows it on its onboard RGB LED.
 
 ```
-firmware/status_light/   arduino sketch (esp32-s3 devkitc-1 / n16r8, onboard ws2812)
-web/                     next.js 16 app: board, people/devices, device endpoint
+firmware/status_light/   main sketch
+firmware/led_test/       LED test sketch, no wifi or secrets needed
+web/                     Next.js app: board, people/devices admin, device endpoint
+STLs/                    case and diffuser models
 ```
 
-## how it fits together
+## Web
 
-- **one app, three surfaces**: board at `/` (week grid + today summary + date ranges), `/people` (weekly schedules, device tokens, last-seen), `/api/status` (device endpoint)
-- **storage**: upstash redis, three hashes. `ol:people` (id -> person json incl. overrides), `ol:devices` (token -> person id), `ol:seen` (token -> last poll). no db, no orm, no migrations
-- **writes are server actions**, so there's no rest api to secure besides the device endpoint
-- **status resolution is server-side**: newest covering override wins, else weekly schedule. device never knows what a calendar is
-- **sick and pto are one status ("out")** on purpose
+Requires Node 22.6+.
 
-device contract:
+```
+cd web
+npm install
+npm run dev
+npm test
+npm run typecheck
+```
+
+Without Redis credentials, `npm run dev` uses an in-memory store that is lost on restart.
+
+### Configuration
+
+| Variable | Description |
+|---|---|
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | Upstash Redis credentials. `UPSTASH_REDIS_REST_URL` / `_TOKEN` also work. Required in production |
+| `ADMIN_ALLOW` | Comma-separated IPs/IPv4 CIDRs allowed to reach the UI |
+| `DEVICE_ALLOW` | Same, for `/api/status` |
+| `OFFICE_TZ` | Default `America/New_York` |
+| `KV_PREFIX` | Redis key prefix, default `ol:` |
+
+The UI has no login. `ADMIN_ALLOW` is the only access control, anyone who passes it can edit anyone, and an unset list allows everyone.
+
+### Deployment
+
+Runs on Vercel with the root directory set to `web`. Connect an Upstash Redis database, which sets the `KV_*` variables, then set both allowlists.
+
+Each poll costs about 3 Redis commands. 12 lights comes to roughly 870k commands a month.
+
+## Firmware
+
+Requires an ESP32-S3-DevKitC-1 or clone and arduino-esp32 core 3.x.
+
+1. Add a person at `/people` and create a device token.
+2. `cp secrets.example.h secrets.h` in `firmware/status_light` and fill it in.
+3. Flash with board "ESP32S3 Dev Module". Serial is 115200 baud.
+
+The LED is on GPIO 48 on most boards and 38 on rev 1.1. Override with `LED_PIN` in `secrets.h`.
+
+To run against a local dev server, set `API_HOST` to your machine's LAN IP, `API_PORT` to 3000 and `API_HTTPS` to 0.
+
+### LED states
+
+| LED | Meaning |
+|---|---|
+| Blue / green / red / amber | Office / remote / out / conference |
+| Dark | Off |
+| White, breathing | Connecting |
+| White pulses | Poll in progress |
+| Purple, breathing | No wifi, or 3 failed polls in a row |
+| Purple to red | Token rejected or malformed response, serial log says which |
+
+The BOOT button polls immediately. The device reboots after 15 minutes without wifi, or if the watchdog trips.
+
+## Device protocol
 
 ```
 GET /api/status
 Authorization: Bearer <token>
 User-Agent: office-light/2
--> 200 "0000FF"   (body is exactly RRGGBB, x-status header has the name,
-                   x-poll = seconds until the next check)
--> 401            token rejected, light shows purple/red right away
--> 404/403/5xx    light counts it as a miss, goes stale purple after 3
+
+200 OK
+x-status: office
+x-poll: 60
+
+0000FF
 ```
 
-**pacing is server-side** (`web/lib/poll.ts`): every minute 6am-7pm office time, every 30 min overnight,
-never sleeping past 6am. change it there, no reflash. firmware clamps x-poll to 15s-60min and falls back
-to 1 min if it's missing. `office-light/1` firmware ignores x-poll and checks every 10 min; the server reads
-the user agent so those lights aren't flagged stale
+The body is exactly `RRGGBB`. A 401 means the token is invalid. A 401 or a 200 with a malformed body shows on the LED immediately, anything else only after 3 failed polls in a row. All failures are retried after 60 seconds.
 
-## run locally
+`x-poll` is the number of seconds until the next poll, clamped by the firmware to 15s-60min. The server sends 60 from 6am to 7pm office time and up to 1800 overnight (`web/lib/poll.ts`). Firmware that identifies as `office-light/1` ignores it and polls every 10 minutes.
 
-```
-cd web
-npm install
-npm run dev        # no redis env = in-memory store, resets on restart
-npm test           # resolve/date/allowlist logic
-```
+Status is resolved on the server: the newest override covering today wins, otherwise the weekly schedule applies.
 
-## deploy
+## Troubleshooting
 
-1. push `web/` to a repo, import in vercel (root dir `web`)
-2. storage -> marketplace -> upstash redis, connect to the project. it sets `KV_REST_API_URL` / `KV_REST_API_TOKEN`, which the app reads
-3. env vars:
-
-| var | what |
-|---|---|
-| `ADMIN_ALLOW` | comma list of ips/cidrs allowed to see the board. vpn egress |
-| `DEVICE_ALLOW` | comma list allowed to hit `/api/status`. guest network egress |
-| `OFFICE_TZ` | defaults to `America/New_York` |
-| `KV_PREFIX` | defaults to `ol:`, change if sharing the redis db |
-
-unset allowlist = open. production with no redis env throws instead of silently using memory
-
-4. add people on `/people`, mint a token per light, paste into `secrets.h`
-
-## flash
-
-1. arduino ide, esp32 core 3.x, board "ESP32S3 Dev Module"
-2. `cp secrets.example.h secrets.h`, fill in
-3. flash, watch serial at 115200. it prints its mac, give that to it if the guest net needs whitelisting
-
-led states (the led runs on its own task, so network work never freezes it):
-- white breathe: joining wifi, then until the first answer comes in
-- status color, gentle breathe: all good. blue office, green remote, red out, amber conference, dark = off
-- quick fades to white and back over whatever it's showing: a check is in flight (at least two 0.6s pulses)
-- slow purple breathe: 3 misses in a row, or no wifi. means "don't trust me"
-- purple swelling to red: token rejected (401), make a new one on /people
-- no wifi for 15 min: reboots
-
-buttons: **boot** = check now, no reboot. **reset** = full reboot, which checks as soon as wifi is back
-
-## gotchas
-
-- **tls**: `roots.h` has isrg x1 + x2 and gts r1 + r4. confirm your host actually chains to one of them (`openssl s_client -showcerts`), especially on a custom domain
-- **ntp**: cert validation wants a real clock. if the guest net blocks udp 123 the serial log will say so
-- **led pin**: 48 on most s3 devkitc-1 clones, 38 on rev 1.1. set `LED_PIN` in secrets.h if it's dark
-- **vercel hobby is personal/non-commercial only**. an internal glock tool is commercial, so this belongs on a pro/team account
-- **redis budget**: ~3 commands per poll. 12 lights at 1/min by day and 1/30min overnight is ~290k polls and ~870k commands/month before ui traffic, check your upstash plan
-- anyone on the vpn can edit anyone. fine for a team, swap in entra sso if that stops being fine
+- **TLS errors:** `roots.h` trusts ISRG Root X1/X2 and GTS Root R1/R4. Check your host's chain with `openssl s_client -connect <host>:443 -showcerts`.
+- **NTP sync fails:** certificate validation needs a valid clock, so the network has to allow outbound UDP 123.
+- **SSID not visible:** the ESP32-S3 only supports 2.4 GHz.
+- **Network requires MAC registration:** the MAC is printed to serial at boot.

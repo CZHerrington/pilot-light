@@ -78,7 +78,7 @@ static uint32_t nextPollIn   = 0;   // poll immediately on boot
 static uint32_t wifiLostAt   = 0;
 static bool     haveColor    = false;
 static bool     clockTried   = false;
-static bool     unauthorized = false;  // last http answer was 401, token needs replacing
+static bool     badAnswer    = false;  // last http answer was a 401 or a 200 that isn't RRGGBB
 static uint32_t pollMs       = DEFAULT_POLL_MS;  // interval the server last asked for
 static volatile bool checkRequested = false;    // set by the boot button isr
 static TaskHandle_t  ledTaskHandle  = nullptr;
@@ -212,7 +212,7 @@ static const char *ledModeName(LedMode m) {
   switch (m) {
     case LED_JOINING:      return "white, joining wifi / first check";
     case LED_STALE:        return "stale purple";
-    case LED_UNAUTHORIZED: return "purple/red, token rejected";
+    case LED_UNAUTHORIZED: return "purple/red, token rejected or bad response";
     case LED_STATUS:       return "status";
     default:               return "blank";
   }
@@ -243,13 +243,16 @@ static void writeLed(uint32_t rgb) {
 // frames: each returns this instant's color, already scaled. ledTask mixes and writes
 
 // cubed curve because the led is linear and eyes aren't. a linear ramp at high brightness reads as solid
-static float breathPhase(uint32_t periodMs) {
-  float phase = (millis() % periodMs) / (float)periodMs;
+// holdMs sits at the peak that long. it comes out of the fades, the period stays the same
+static float breathPhase(uint32_t periodMs, uint32_t holdMs = 0) {
+  uint32_t t = millis() % periodMs, fade = periodMs - holdMs, peak = fade / 2;
+  if (t > peak) t = t < peak + holdMs ? peak : t - holdMs;
+  float phase = t / (float)fade;
   return 0.5f - 0.5f * cosf(phase * 2.0f * PI);  // 0..1..0
 }
 
-static uint32_t breatheFrame(uint32_t rgb, uint32_t periodMs, uint8_t minLevel = 4) {
-  float k = breathPhase(periodMs);
+static uint32_t breatheFrame(uint32_t rgb, uint32_t periodMs, uint8_t minLevel = 4, uint32_t holdMs = 0) {
+  float k = breathPhase(periodMs, holdMs);
   return scaleRgb(rgb, (uint8_t)(minLevel + k * k * k * (BRIGHTNESS - minLevel)));
 }
 
@@ -258,7 +261,7 @@ static uint32_t staleFrame() {
   return breatheFrame(0x8000FF, 4000);
 }
 
-// dim purple swelling to bright red = "server says my token is bad, make a new one"
+// dim purple swelling to bright red = "server answered and it's wrong", bad token or bad body. serial says which
 // hue follows the plain phase so it isn't purple most of the cycle, brightness keeps the cubed curve
 static uint32_t unauthorizedFrame() {
   float k = breathPhase(4000);
@@ -272,8 +275,8 @@ static uint32_t modeFrame(LedMode mode, uint32_t rgb) {
     case LED_JOINING:      return breatheFrame(0xFFFFFF, 2000);  // quicker white breathe
     case LED_STALE:        return staleFrame();
     case LED_UNAUTHORIZED: return unauthorizedFrame();
-    // gentle 60-100% breathe so it reads as alive, not a different state
-    case LED_STATUS:       return breatheFrame(rgb, 6000, BRIGHTNESS * 3 / 5);
+    // 50-100% breathe with a short hold at the top, so it reads as alive, not a different state
+    case LED_STATUS:       return breatheFrame(rgb, 6000, BRIGHTNESS / 2, 300);
     default:               return 0x000000;
   }
 }
@@ -316,8 +319,8 @@ static void ledTask(void *) {
 
 // what loop() wants shown, from the poll state
 static void publishLed() {
-  // a 401 is definitive, show it right away instead of waiting out FAILS_TO_STALE
-  if (unauthorized) showLed(LED_UNAUTHORIZED);
+  // a wrong answer is definitive, show it right away instead of waiting out FAILS_TO_STALE
+  if (badAnswer) showLed(LED_UNAUTHORIZED);
   else if (haveColor && failCount < FAILS_TO_STALE) showLed(LED_STATUS, currentColor);
   else if (!haveColor && failCount == 0) showLed(LED_JOINING);  // booting, first answer not in yet
   else showLed(LED_STALE);
@@ -514,8 +517,8 @@ static bool pollStatus() {
     return false;
   }
   // only a real answer from the server changes this, a network blip shouldn't hide a bad token
-  unauthorized = code == 401;
-  if (unauthorized) {
+  badAnswer = code == 401;
+  if (badAnswer) {
     fail("http: 401, token rejected. make a new one on the people page (%lums)", ms);
     return false;
   }
@@ -526,6 +529,7 @@ static bool pollStatus() {
 
   uint32_t color;
   if (!parseHex(body, color)) {
+    badAnswer = true;  // same led as a bad token
     fail("http: bad body '%s'", body.c_str());
     return false;
   }
