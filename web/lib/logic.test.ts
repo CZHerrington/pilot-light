@@ -6,7 +6,7 @@ import { DAY_POLL_S, honorsPoll, LEGACY_POLL_S, NIGHT_POLL_S, pollSeconds, stale
 import { addDays, isISODate, mondayOf, todayISO, weekdayOf } from "./time.ts";
 import { ipAllowed, parseAllowlist } from "./ip.ts";
 import { lights } from "./lights.ts";
-import { normalizeSeen } from "./store.ts";
+import { getStore, newPersonId, normalizeSeen } from "./store.ts";
 
 const zach = (): Person => ({
   id: "z",
@@ -155,4 +155,33 @@ test("staleness follows the interval the light was given", () => {
   const by = Object.fromEntries(lights(devices, seen, [zach()], "2026-12-14", now).map((l) => [l.token, l]));
   assert.deepEqual([by.day.fresh, by.night.fresh, by.old.fresh], [false, true, true]);
   assert.equal(by.old.poll, LEGACY_POLL_S);
+});
+
+test("person ids survive the redis client", async (t) => {
+  // fake upstash: just enough of hset/hget/hgetall behind the real client
+  const db: Record<string, Record<string, string>> = {};
+  const run = ([cmd, key, ...args]: string[]) => {
+    const h = (db[key] ??= {});
+    if (cmd === "hset") h[args[0]] = args[1];
+    return cmd === "hget" ? (h[args[0]] ?? null) : cmd === "hgetall" ? Object.entries(h).flat() : 1;
+  };
+  const enc = (v: unknown): unknown => (Array.isArray(v) ? v.map(enc) : typeof v === "string" ? btoa(v) : v);
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)); // one command, or a list of them when the client batches
+    return Response.json(Array.isArray(body[0]) ? body.map((c: string[]) => ({ result: enc(run(c)) })) : { result: enc(run(body)) });
+  });
+  process.env.KV_REST_API_URL = "http://redis.test";
+  process.env.KV_REST_API_TOKEN = "x";
+  const store = getStore();
+
+  const digits = "12345678-0000-4000-8000-000000000000";
+  const id = newPersonId(digits);
+  assert.equal(id, "p12345678");
+  await store.putDevice("light", id);
+  assert.equal(await store.devicePerson("light"), id);
+  assert.equal((await store.listDevices()).light, id);
+
+  // the bug this guards against: without the letter it comes back as a number
+  await store.putDevice("bare", digits.slice(0, 8));
+  assert.equal(typeof (await store.devicePerson("bare")), "number");
 });

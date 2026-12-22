@@ -2,7 +2,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
-import { getStore } from "@/lib/store.ts";
+import { getStore, newPersonId } from "@/lib/store.ts";
 import { prune, setDay } from "@/lib/resolve.ts";
 import { DEFAULT_WEEKLY, isStatus, type Person, type Status } from "@/lib/status.ts";
 import { isISODate, todayISO } from "@/lib/time.ts";
@@ -92,7 +92,7 @@ export async function addPersonAction(fd: FormData): Promise<ActionResult> {
   return run(async () => {
     const name = str(fd, "name").slice(0, 60);
     if (!name) throw new UserError("Enter a name.");
-    await getStore().putPerson({ id: shortId(), name, weekly: [...DEFAULT_WEEKLY], overrides: [] });
+    await getStore().putPerson({ id: newPersonId(), name, weekly: [...DEFAULT_WEEKLY], overrides: [] });
   });
 }
 

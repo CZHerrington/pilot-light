@@ -12,6 +12,10 @@ const PEOPLE = P + "people";
 const DEVICES = P + "devices";
 const SEEN = P + "seen";
 
+// leading letter on purpose: the redis client turns an all-digit string into a number on read,
+// and then it stops matching the person it belongs to
+export const newPersonId = (uuid: string = crypto.randomUUID()) => "p" + uuid.slice(0, 8);
+
 export interface Store {
   listPeople(): Promise<Person[]>;
   getPerson(id: string): Promise<Person | null>;
